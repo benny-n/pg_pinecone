@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`pinecone.iterative_scan = 'settled'`.** An optional scan mode with better recall for larger `LIMIT`s and filters.
+  `auto` stays the default. See [Iterative scan](docs/reference.md#iterative-scan).
 - **Native indexes on `halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` for
   `USING pinecone`, and `create_index` / `set_engine` pick them for a `halfvec` column. Half the table and half
   each rescored row's read; the rescore ranks by the stored values. The update script adds the operator classes

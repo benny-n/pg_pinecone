@@ -18,6 +18,10 @@
 //! `k` (`max(10, pool / 10)`), not the `LIMIT`: the walk goes on until `floor` rows are found, so a
 //! `LIMIT` up to that many rows is filled, but the ranks after `k` are the rows it fetched, in exact
 //! order. It ends at the latest when the buffer is spent (the cap).
+//!
+//! **Settled order**: [`Settled`] hands rows out one step at a time, as far as the caller asks.
+
+use std::collections::BinaryHeap;
 
 use super::{
     kernel::Kernel,
@@ -47,6 +51,17 @@ pub(crate) struct Candidate {
     pub(crate) lo: f32,
 }
 
+impl Candidate {
+    /// `lo`, or nothing to rely on for a NaN.
+    fn bound(&self) -> f32 {
+        if self.lo.is_nan() {
+            f32::NEG_INFINITY
+        } else {
+            self.lo
+        }
+    }
+}
+
 /// What a scan sums up for `pinecone.last_scan_stats()`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ScanCounters {
@@ -58,11 +73,35 @@ pub(crate) struct ScanCounters {
     pub(crate) blocks_skipped: u64,
 }
 
-/// The candidates of the probed lists: all of them, or the best `cap` by estimate.
+/// The part of the [`by_bound`] order that the buffer covers.
+#[derive(Clone, Copy, Debug, Default)]
+struct Stretch {
+    after: Option<Candidate>,
+    upto: Option<Candidate>,
+    keep: Option<Candidate>,
+}
+
+impl Stretch {
+    fn covers(&self, c: &Candidate) -> bool {
+        self.after.is_none_or(|a| by_bound(c, &a).is_gt())
+            && self.upto.is_none_or(|u| by_bound(c, &u).is_le())
+    }
+
+    /// Nothing more to drop.
+    fn is_tight(&self) -> bool {
+        self.upto
+            .zip(self.keep)
+            .is_some_and(|(u, k)| by_bound(&u, &k).is_eq())
+    }
+}
+
+/// The candidates of the probed lists: all of them, or the best `cap`.
 pub(crate) struct CandBuf {
     cands: Vec<Candidate>,
     cap: usize,
     theta: f32,
+    /// Set when it ranks by bound.
+    stretch: Option<Stretch>,
 }
 
 impl CandBuf {
@@ -72,6 +111,7 @@ impl CandBuf {
             cands: Vec::new(),
             cap: 0,
             theta: f32::INFINITY,
+            stretch: None,
         }
     }
 
@@ -81,22 +121,57 @@ impl CandBuf {
             cands: Vec::new(),
             cap: cap.max(1),
             theta: f32::INFINITY,
+            stretch: None,
         }
     }
 
-    /// A record is admitted when its estimate is below this (or a NaN): infinite until the buffer
-    /// first holds twice its cap, then the `cap`-th best estimate seen at the last trim.
+    /// Goes on from `cands`, ranked by bound.
+    fn by_bound(cands: Vec<Candidate>, cap: usize, stretch: Stretch) -> CandBuf {
+        CandBuf {
+            cands,
+            cap: cap.max(1),
+            theta: stretch.upto.map_or(f32::INFINITY, |u| u.bound().next_up()),
+            stretch: Some(stretch),
+        }
+    }
+
+    fn ranks_by_bound(&self) -> bool {
+        self.stretch.is_some()
+    }
+
+    /// A record is admitted when its key is below this (or a NaN): infinite until the buffer
+    /// first holds twice its cap.
     pub(crate) fn theta(&self) -> f32 {
         self.theta
     }
 
     pub(crate) fn push(&mut self, c: Candidate) {
-        self.cands.push(c);
+        if self.stretch.is_none_or(|s| s.covers(&c)) {
+            self.cands.push(c);
+        }
     }
 
     /// Cuts a buffer of twice its cap back to the cap and tightens `theta`.
     pub(crate) fn trim_if_full(&mut self) {
-        if self.cap > 0 && self.cands.len() >= 2 * self.cap {
+        if self.cap == 0 || self.cands.len() < 2 * self.cap {
+            return;
+        }
+        if let Some(stretch) = &mut self.stretch {
+            if stretch.is_tight() {
+                return;
+            }
+            self.cands.select_nth_unstable_by(self.cap - 1, by_bound);
+            let mut last = self.cands[self.cap - 1];
+            match stretch.keep {
+                Some(keep) if by_bound(&last, &keep).is_lt() => {
+                    last = keep;
+                    self.cands.retain(|c| by_bound(c, &last).is_le());
+                }
+                _ => self.cands.truncate(self.cap),
+            }
+            stretch.upto = Some(last);
+            self.theta = last.bound().next_up();
+        } else {
             self.cands
                 .select_nth_unstable_by(self.cap - 1, |a, b| nan_last(a.est, b.est));
             self.cands.truncate(self.cap);
@@ -111,9 +186,9 @@ impl CandBuf {
         self.cands.len()
     }
 
-    /// The best `cap` candidates, unsorted, for a bounded buffer; everything for an unbounded one.
+    /// The best `cap` candidates, unsorted, for a bounded buffer; everything for the others.
     pub(crate) fn into_candidates(mut self) -> Vec<Candidate> {
-        if self.cap > 0 && self.cands.len() > self.cap {
+        if !self.ranks_by_bound() && self.cap > 0 && self.cands.len() > self.cap {
             self.cands
                 .select_nth_unstable_by(self.cap - 1, |a, b| nan_last(a.est, b.est));
             self.cands.truncate(self.cap);
@@ -129,8 +204,8 @@ pub(crate) struct Scoring<'a> {
     pub(crate) metric: Metric,
     /// `D`, the code width in bits.
     pub(crate) dp: usize,
-    /// Compute the pruning bound (else candidates carry `lo = -inf`).
-    pub(crate) with_lo: bool,
+    /// The width of the candidates' bound; `None`: they carry `lo = -inf`.
+    pub(crate) margin: Option<f32>,
 }
 
 /// Whether a key passes the admission bound: below `theta`, or a NaN (an overflowing vector: the exact
@@ -198,14 +273,31 @@ pub(crate) fn scan_page(
             &mut scores,
         );
         let est = &scores.est[..live];
+        let bounds = |lo: &mut [f32]| {
+            if let Some(margin) = scoring.margin {
+                rabitq::score_block_bounds(
+                    scoring.metric,
+                    scoring.prep,
+                    margin,
+                    &input,
+                    &scores,
+                    lo,
+                );
+            }
+        };
+        let by_bound = buf.ranks_by_bound();
+        if by_bound {
+            bounds(&mut lo[..live]);
+        }
+        let key = if by_bound { &lo[..live] } else { est };
         let theta = buf.theta();
         // After the first `cap` candidates nearly every block ends here, on one vector compare.
-        if !any_admitted(est, theta) {
+        if !any_admitted(key, theta) {
             counters.blocks_skipped += 1;
             continue;
         }
         let mut admit = 0u64;
-        for (r, e) in est.iter().enumerate() {
+        for (r, e) in key.iter().enumerate() {
             admit |= u64::from(mask >> r & 1 == 1 && admitted(*e, theta)) << r;
         }
         if admit == 0 {
@@ -213,15 +305,8 @@ pub(crate) fn scan_page(
             continue;
         }
         counters.admitted += u64::from(admit.count_ones());
-        if scoring.with_lo {
-            rabitq::score_block_bounds(
-                scoring.metric,
-                scoring.prep,
-                rabitq::PRUNE_MARGIN,
-                &input,
-                &scores,
-                &mut lo[..live],
-            );
+        if !by_bound {
+            bounds(&mut lo[..live]);
         }
         let first = b * lanes;
         let mut rest = admit;
@@ -231,7 +316,7 @@ pub(crate) fn scan_page(
             buf.push(Candidate {
                 tid: page.tid(first + r),
                 est: est[r],
-                lo: if scoring.with_lo {
+                lo: if scoring.margin.is_some() {
                     lo[r]
                 } else {
                     f32::NEG_INFINITY
@@ -289,16 +374,9 @@ pub(crate) fn rescore_progressive(
     exact: &mut impl FnMut(&Candidate) -> Option<f32>,
 ) -> Outcome {
     let n = cands.len();
-    let lo_of = |c: &Candidate| {
-        if c.lo.is_nan() {
-            f32::NEG_INFINITY
-        } else {
-            c.lo
-        }
-    };
     let mut tail_lo = vec![f32::INFINITY; n + 1];
     for i in (0..n).rev() {
-        tail_lo[i] = tail_lo[i + 1].min(lo_of(&cands[i]));
+        tail_lo[i] = tail_lo[i + 1].min(cands[i].bound());
     }
     let k = plan.k.max(1);
     let mut best: Vec<f32> = Vec::with_capacity(k + plan.batch);
@@ -312,7 +390,7 @@ pub(crate) fn rescore_progressive(
         let mut taken = 0;
         while i < n && taken < plan.batch.max(1) {
             let c = &cands[i];
-            if !prune || out.found.len() < plan.floor || lo_of(c) < tau {
+            if !prune || out.found.len() < plan.floor || c.bound() < tau {
                 out.fetched.push(i);
                 taken += 1;
                 if let Some(key) = exact(c) {
@@ -332,6 +410,193 @@ pub(crate) fn rescore_progressive(
         }
     }
     out
+}
+
+/// Candidates [`Settled`] sorts first; each further run is [`RUN_GROWTH`] times as long.
+const FIRST_RUN: usize = 256;
+const RUN_GROWTH: usize = 4;
+/// Candidates a settled scan keeps.
+pub(crate) const KEPT: usize = 4_096;
+
+/// A fetched row that waits for its turn: nearest first, ties by TID, a NaN last.
+#[derive(Clone, Copy, Debug)]
+struct Waiting {
+    key: f32,
+    tid: (u32, u16),
+}
+
+impl Ord for Waiting {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        nan_last(other.key, self.key).then_with(|| other.tid.cmp(&self.tid))
+    }
+}
+
+impl PartialOrd for Waiting {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Waiting {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Waiting {}
+
+/// Ascending bound, ties by TID.
+fn by_bound(a: &Candidate, b: &Candidate) -> std::cmp::Ordering {
+    a.bound()
+        .total_cmp(&b.bound())
+        .then_with(|| a.tid.cmp(&b.tid))
+}
+
+/// What [`Settled::next_rows`] did.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Served {
+    /// `(heap TID, exact key)`, nearest first.
+    pub(crate) rows: Vec<((u32, u16), f32)>,
+    /// Candidates a fetch was issued for.
+    pub(crate) fetched: u64,
+}
+
+/// The candidates of the probed lists, handed out by exact distance.
+pub(crate) struct Settled {
+    /// `[..next]` are fetched, `[next..run]` are sorted.
+    cands: Vec<Candidate>,
+    next: usize,
+    run: usize,
+    run_len: usize,
+    /// Fetched, not handed out yet.
+    waiting: BinaryHeap<Waiting>,
+    /// Where `cands` ends.
+    upto: Option<Candidate>,
+    /// The furthest candidate fetched. `upto` must never fall behind it, or a row comes twice.
+    furthest: Option<Candidate>,
+    cap: usize,
+}
+
+impl Settled {
+    /// `cap`: see [`KEPT`].
+    pub(crate) fn new(cap: usize) -> Settled {
+        Settled {
+            cands: Vec::new(),
+            next: 0,
+            run: 0,
+            run_len: 0,
+            waiting: BinaryHeap::new(),
+            upto: None,
+            furthest: None,
+            cap,
+        }
+    }
+
+    /// The buffer for further lists; [`close`](Self::close) takes it back.
+    pub(crate) fn open(&mut self) -> CandBuf {
+        let mut cands = std::mem::take(&mut self.cands);
+        cands.drain(..self.next);
+        self.next = 0;
+        let stretch = Stretch {
+            after: None,
+            upto: self.upto,
+            keep: self.furthest,
+        };
+        CandBuf::by_bound(cands, self.cap, stretch)
+    }
+
+    pub(crate) fn close(&mut self, buf: CandBuf) {
+        self.cands = buf.cands;
+        self.upto = buf.stretch.and_then(|s| s.upto);
+        (self.next, self.run, self.run_len) = (0, 0, 0);
+    }
+
+    /// There may be candidates not fetched yet.
+    pub(crate) fn has_unread(&self) -> bool {
+        self.next < self.cands.len() || self.upto.is_some()
+    }
+
+    /// Nothing left to fetch or to hand out.
+    pub(crate) fn is_spent(&self) -> bool {
+        !self.has_unread() && self.waiting.is_empty()
+    }
+
+    /// No candidate not fetched yet has a bound below this.
+    fn bound(&mut self) -> Option<f32> {
+        if self.next == self.run && self.run < self.cands.len() {
+            self.run_len = match self.run_len {
+                0 => FIRST_RUN,
+                len => len.saturating_mul(RUN_GROWTH),
+            };
+            let rest = &mut self.cands[self.run..];
+            let len = self.run_len.min(rest.len());
+            if len < rest.len() {
+                rest.select_nth_unstable_by(len - 1, by_bound);
+            }
+            rest[..len].sort_unstable_by(by_bound);
+            self.run += len;
+        }
+        self.cands
+            .get(self.next)
+            .or(self.upto.as_ref())
+            .map(Candidate::bound)
+    }
+
+    /// Reads on when all kept candidates are fetched.
+    fn read_on(&mut self, rescan: &mut impl FnMut(&mut CandBuf)) {
+        self.cap = self.cap.saturating_mul(RUN_GROWTH);
+        let stretch = Stretch {
+            after: self.upto,
+            ..Stretch::default()
+        };
+        let mut buf = CandBuf::by_bound(Vec::new(), self.cap, stretch);
+        rescan(&mut buf);
+        self.close(buf);
+    }
+
+    /// The next rows, at least one unless none is left. `exact` gives a candidate's exact key (`None`: the row
+    /// is gone), `rescan` scores the probed lists again, `budget` caps the fetches.
+    pub(crate) fn next_rows(
+        &mut self,
+        budget: u64,
+        rescan: &mut impl FnMut(&mut CandBuf),
+        exact: &mut impl FnMut(&Candidate) -> Option<f32>,
+    ) -> Served {
+        let mut served = Served::default();
+        loop {
+            let bound = if served.fetched < budget {
+                self.bound()
+            } else {
+                None
+            };
+            while let Some(row) = self.waiting.peek()
+                && bound.is_none_or(|b| row.key <= b)
+            {
+                served.rows.push((row.tid, row.key));
+                self.waiting.pop();
+            }
+            if bound.is_none() || !served.rows.is_empty() {
+                return served;
+            }
+            if self.next == self.cands.len() {
+                self.read_on(rescan);
+                continue;
+            }
+            let left = usize::try_from(budget - served.fetched).unwrap_or(usize::MAX);
+            let end = self.run.min(self.next + RESCORE_BATCH.min(left));
+            for c in &self.cands[self.next..end] {
+                if let Some(key) = exact(c) {
+                    self.waiting.push(Waiting { key, tid: c.tid });
+                }
+            }
+            let last = self.cands[end - 1];
+            if self.furthest.is_none_or(|f| by_bound(&last, &f).is_gt()) {
+                self.furthest = Some(last);
+            }
+            served.fetched += (end - self.next) as u64;
+            self.next = end;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -550,6 +815,217 @@ mod tests {
             "fewer than k real keys bound nothing"
         );
         assert_eq!(top_ids(&out.found, 5), vec![295, 296, 297, 298, 299]);
+    }
+
+    /// Every row a walk hands out, and the candidates it fetched.
+    fn walk(
+        settled: &mut Settled,
+        cands: &[Candidate],
+        exact: &[f32],
+        rows: usize,
+        budget: u64,
+    ) -> (Vec<(usize, f32)>, Vec<usize>) {
+        let (mut out, mut fetched) = (Vec::new(), Vec::new());
+        while out.len() < rows {
+            let left = budget - fetched.len() as u64;
+            let served = settled.next_rows(left, &mut |buf| offer(buf, cands), &mut |c| {
+                fetched.push(c.tid.0 as usize);
+                Some(exact[c.tid.0 as usize])
+            });
+            if served.rows.is_empty() {
+                break;
+            }
+            out.extend(served.rows.iter().map(|&(tid, key)| (tid.0 as usize, key)));
+        }
+        (out, fetched)
+    }
+
+    /// What [`scan_page`] does with a list of these candidates.
+    fn offer(buf: &mut CandBuf, cands: &[Candidate]) {
+        for block in cands.chunks(64) {
+            let theta = buf.theta();
+            for c in block.iter().filter(|c| admitted(c.lo, theta)) {
+                buf.push(*c);
+            }
+            buf.trim_if_full();
+        }
+    }
+
+    fn probe_into(settled: &mut Settled, cands: &[Candidate]) {
+        let mut buf = settled.open();
+        offer(&mut buf, cands);
+        settled.close(buf);
+    }
+
+    fn settled(cands: &[Candidate], cap: usize) -> Settled {
+        let mut settled = Settled::new(cap);
+        probe_into(&mut settled, cands);
+        settled
+    }
+
+    #[test]
+    fn settled_rows_leave_in_order() {
+        let mut rng = Rng::new(7);
+        for round in 0..200 {
+            let n = [1, 5, 40, 255, 256, 257, 2_000][round % 7];
+            let (noise, slack) = [(0.02, 0.01), (0.1, 0.05), (0.3, 0.2)][round % 3];
+            let (mut cands, exact) = synthetic(&mut rng, n, noise, slack);
+            if round % 2 == 1 {
+                cands
+                    .iter_mut()
+                    .for_each(|c| c.lo = (c.lo * 20.0).floor() / 20.0);
+            }
+            let mut order: Vec<usize> = (0..n).collect();
+            order.sort_by(|&a, &b| exact[a].total_cmp(&exact[b]).then(a.cmp(&b)));
+            for (rows, cap) in [(1, 1), (10, 7), (n / 2, 100), (n, 30), (n, KEPT)] {
+                let mut walked = settled(&cands, cap);
+                assert!(walked.cands.len() <= 2 * cap + 64, "the buffer is bounded");
+                let (out, fetched) = walk(&mut walked, &cands, &exact, rows, u64::MAX);
+                assert!(out.len() >= rows.min(n), "round {round}, {rows} of {n}");
+                let ids: Vec<usize> = out.iter().map(|r| r.0).collect();
+                assert_eq!(ids, order[..ids.len()], "round {round}, {rows} of {n}");
+                let last = out.last().map_or(f32::NEG_INFINITY, |r| r.1);
+                let needed = cands.iter().filter(|c| c.lo <= last).count();
+                assert!(
+                    fetched.len() <= needed + RESCORE_BATCH,
+                    "round {round}: {} fetched, {needed} needed",
+                    fetched.len()
+                );
+                let distinct: HashSet<usize> = fetched.iter().copied().collect();
+                assert_eq!(distinct.len(), fetched.len(), "no candidate twice");
+            }
+        }
+    }
+
+    #[test]
+    fn candidates_can_be_added_later() {
+        let mut rng = Rng::new(8);
+        let (cands, exact) = synthetic(&mut rng, 900, 0.1, 0.05);
+        let (early, late): (Vec<_>, Vec<_>) = cands.iter().copied().partition(|c| c.tid.0 % 3 != 0);
+        for cap in [16, KEPT] {
+            let mut walked = settled(&early, cap);
+            let (first, _) = walk(&mut walked, &early, &exact, 50, u64::MAX);
+            probe_into(&mut walked, &late);
+            let (rest, _) = walk(&mut walked, &cands, &exact, usize::MAX, u64::MAX);
+            assert!(walked.is_spent());
+            assert_eq!(first.len() + rest.len(), 900, "cap {cap}");
+            let all: HashSet<usize> = first.iter().chain(&rest).map(|r| r.0).collect();
+            assert_eq!(all.len(), 900, "cap {cap}: every row once");
+            for part in [&first, &rest] {
+                assert!(part.windows(2).all(|w| w[0].1 <= w[1].1), "exact order");
+            }
+            assert!(
+                rest[0].1 < first[first.len() - 1].1,
+                "premise: a late list holds a nearer row"
+            );
+        }
+    }
+
+    #[test]
+    fn no_row_comes_twice() {
+        let mut rng = Rng::new(13);
+        for round in 0..200 {
+            let cap = [1usize, 5, 30][round % 3];
+            let (cands, exact) = synthetic(&mut rng, 700, 0.1, 0.1);
+            let list = |i: usize| -> Vec<Candidate> {
+                cands
+                    .iter()
+                    .copied()
+                    .filter(|c| c.tid.0 as usize % 7 == i)
+                    .collect()
+            };
+            let mut walked = settled(&list(0), cap);
+            let mut probed = list(0);
+            let mut ids = Vec::new();
+            for i in 1..=7 {
+                let rows = if i < 7 { 20 + round % 40 } else { usize::MAX };
+                let (out, _) = walk(&mut walked, &probed, &exact, rows, u64::MAX);
+                ids.extend(out.iter().map(|r| r.0));
+                if i < 7 {
+                    probe_into(&mut walked, &list(i));
+                    probed.extend(list(i));
+                }
+            }
+            assert!(walked.is_spent());
+            let distinct: HashSet<usize> = ids.iter().copied().collect();
+            assert_eq!((ids.len(), distinct.len()), (700, 700), "round {round}");
+        }
+    }
+
+    #[test]
+    fn a_buffer_by_bound() {
+        let mut rng = Rng::new(12);
+        for metric in [Metric::L2, Metric::Ip, Metric::Cosine] {
+            let s = setup(&mut rng, 256, 2_500, metric);
+            let (mut all, _) = scan_all(&s, false, None, CandBuf::unbounded(), true);
+            all.sort_by(by_bound);
+            for cap in [1, 100, 2_000] {
+                let buf = CandBuf::by_bound(Vec::new(), cap, Stretch::default());
+                let (mut kept, counters) = scan_all(&s, false, None, buf, true);
+                kept.sort_by(by_bound);
+                assert!(kept.len() >= cap && kept.len() < 2 * cap + 64, "cap {cap}");
+                assert_eq!(kept, all[..kept.len()], "{metric:?}, cap {cap}");
+                assert_eq!(counters.scanned, 2_500);
+            }
+        }
+    }
+
+    #[test]
+    fn a_budget_ends_the_fetches() {
+        let mut rng = Rng::new(9);
+        let (cands, exact) = synthetic(&mut rng, 1_000, 0.3, 0.3);
+        for budget in [1u64, 31, 32, 33, 300] {
+            let mut walked = settled(&cands, 50);
+            let (out, fetched) = walk(&mut walked, &cands, &exact, usize::MAX, budget);
+            assert_eq!(fetched.len() as u64, budget);
+            assert_eq!(out.len() as u64, budget);
+            assert!(out.windows(2).all(|w| w[0].1 <= w[1].1), "budget {budget}");
+        }
+        let mut walked = settled(&cands, 50);
+        let (none, fetched) = walk(&mut walked, &cands, &exact, usize::MAX, 0);
+        assert!(none.is_empty() && fetched.is_empty());
+    }
+
+    #[test]
+    fn rows_that_are_gone_and_nan() {
+        let cands: Vec<Candidate> = (0..100)
+            .map(|i| cand(i, i as f32, i as f32 - 0.5))
+            .collect();
+        let mut walked = settled(&cands, 10);
+        let mut rows = Vec::new();
+        loop {
+            let served = walked.next_rows(
+                u64::MAX,
+                &mut |buf| offer(buf, &cands),
+                &mut |c| match c.tid.0 {
+                    i if i % 2 == 0 => None,
+                    7 => Some(f32::NAN),
+                    9 => Some(f32::from_bits(NEGATIVE_NAN)),
+                    _ => Some(c.est),
+                },
+            );
+            if served.rows.is_empty() {
+                break;
+            }
+            rows.extend(served.rows.iter().map(|r| r.0.0));
+        }
+        let nan: HashSet<u32> = rows.split_off(48).into_iter().collect();
+        assert_eq!(nan, HashSet::from([7, 9]));
+        assert!(rows.windows(2).all(|w| w[0] < w[1]) && rows.iter().all(|i| i % 2 == 1));
+        assert!(walked.is_spent());
+    }
+
+    #[test]
+    fn a_candidate_without_a_bound() {
+        let mut cands: Vec<Candidate> = (0..500)
+            .map(|i| cand(i, i as f32, i as f32 - 0.5))
+            .collect();
+        cands[400].lo = f32::NAN;
+        cands[450].lo = f32::NEG_INFINITY;
+        let exact: Vec<f32> = (0..500).map(|i| i as f32).collect();
+        let (out, fetched) = walk(&mut settled(&cands, 20), &cands, &exact, 1, u64::MAX);
+        assert_eq!(out[0].0, 0);
+        assert!(fetched[..2].contains(&400) && fetched[..2].contains(&450));
     }
 
     /// x86 arithmetic makes a NaN with the sign bit set (`inf - inf`, `0 * inf`), which `total_cmp`
@@ -821,7 +1297,7 @@ mod tests {
             prep: &s.prep,
             metric: s.metric,
             dp: s.dp,
-            with_lo,
+            margin: with_lo.then_some(rabitq::PRUNE_MARGIN),
         };
         let mut counters = ScanCounters::default();
         for page in pages_of(&s.r, has_filter) {

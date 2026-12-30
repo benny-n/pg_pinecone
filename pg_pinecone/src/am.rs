@@ -86,7 +86,7 @@ static AM_MAX_TOPK: GucSetting<i32> = GucSetting::<i32>::new(10_000);
 /// executor wants more rows (native: the next lists, `local::scan`; remote: a
 /// larger `topK`, [`amgettuple_remote`]). `strict_order` drops rows that would
 /// arrive out of distance order (so it may return fewer rows), `relaxed_order`
-/// keeps them.
+/// keeps them. `settled` is a native mode of its own; a remote scan reads it as `relaxed_order`.
 ///
 /// `auto` (the boot value) resolves per engine, since one GUC serves both: a native scan returns
 /// `off`'s first batch and goes on as `relaxed_order` only if the executor asks for more
@@ -101,15 +101,18 @@ pub(crate) enum IterativeScan {
     RelaxedOrder,
     #[name = c"strict_order"]
     StrictOrder,
+    #[name = c"settled"]
+    Settled,
 }
 static ITERATIVE_SCAN: GucSetting<IterativeScan> =
     GucSetting::<IterativeScan>::new(IterativeScan::Auto);
 
 impl IterativeScan {
-    /// What a remote scan runs: `auto` is `off` there, so the remote default is unchanged.
+    /// What a remote scan runs.
     pub(crate) fn for_remote(self) -> IterativeScan {
         match self {
             IterativeScan::Auto => IterativeScan::Off,
+            IterativeScan::Settled => IterativeScan::RelaxedOrder,
             explicit => explicit,
         }
     }
@@ -189,8 +192,10 @@ pub(crate) fn init_gucs() {
         c"Whether a pg_pinecone index scan keeps fetching past its first batch while the \
           executor still wants rows: auto (a native index returns off's first batch with the \
           early stop and then goes on as relaxed_order; a remote index runs off), off (one batch), \
-          relaxed_order (ordered per batch) or strict_order (ordered, but may return fewer \
-          rows). Not used by engine => 'pgvector' indexes.",
+          relaxed_order (ordered per batch), strict_order (ordered, but may return fewer \
+          rows) or settled (native: rows leave one by one, once the error bound says that no row \
+          of the probed lists is nearer; remote: relaxed_order). Not used by engine => 'pgvector' \
+          indexes.",
         c"Prefer relaxed_order and re-sort its few rows in a CTE for exact order: strict_order \
           drops every row closer than the last one it returned and can rescore up to \
           max_scan_tuples rows for a handful of results.",
@@ -2975,6 +2980,10 @@ mod tests {
     #[test]
     fn auto_is_off_for_a_remote_index_and_explicit_modes_stay_as_set() {
         assert_eq!(IterativeScan::Auto.for_remote(), IterativeScan::Off);
+        assert_eq!(
+            IterativeScan::Settled.for_remote(),
+            IterativeScan::RelaxedOrder
+        );
         for explicit in [
             IterativeScan::Off,
             IterativeScan::RelaxedOrder,

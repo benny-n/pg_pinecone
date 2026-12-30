@@ -52,6 +52,8 @@ pub(crate) const EPSILON: f32 = 1.9;
 /// 100,000, against 3 in 100 at 1.9 sigma, where 6 to 14 % of the queries of the test sets lose a
 /// neighbour).
 pub(crate) const PRUNE_MARGIN: f32 = 2.0;
+/// The margin of a settled scan.
+pub(crate) const SETTLE_MARGIN: f32 = 1.5;
 /// Bits per query coordinate; the metapage's `bq_bits`.
 pub(crate) const QUERY_BITS: u32 = 4;
 pub(crate) const QUERY_LEVELS: u32 = (1 << QUERY_BITS) - 1;

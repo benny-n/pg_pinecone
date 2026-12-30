@@ -109,6 +109,11 @@
 //! (`pinecone.last_scan_stats()` says which). Mode L and the flat path already
 //! return every qualifying row and ignore all of this.
 //!
+//! ## Settled scan (`pinecone.iterative_scan = settled`)
+//!
+//! Rows leave as the executor asks for them ([`blockscan::Settled`]), and further lists are probed on the way.
+//! The order is not guaranteed. `pinecone.max_scan_tuples` caps the fetches.
+//!
 //! ## The two-mode FILTERED scan
 //!
 //! When `amrescan` hands this scan an equality scankey on the index's filter
@@ -157,7 +162,8 @@ use pgrx::{
 use crate::am::{IterativeScan, iterative_scan, max_scan_tuples, tid_of};
 
 use super::{
-    blockscan::{self, CandBuf, Candidate, Plan, ScanCounters, Scoring, nan_last},
+    blockscan::{self, CandBuf, Candidate, Plan, ScanCounters, Scoring, Settled, nan_last},
+    calibrate,
     kernel::{self, Kernel},
     metapage::{self, FilterKind, INVALID_BLOCK, MetaPage},
     metric::{
@@ -367,6 +373,24 @@ fn nprobe_for(
         return legacy_nprobe(n_lists_now as u32) as usize;
     }
     (stored as usize).min(n_lists_now)
+}
+
+/// Up to this many rows a settled scan reads every list.
+const ALL_LISTS_ROWS: u32 = 100_000;
+
+/// The lists a settled scan starts with.
+fn settled_start(nprobe: usize, n_lists: usize, rows: u32, session_fraction: f64) -> usize {
+    if rows <= ALL_LISTS_ROWS && session_fraction <= 0.0 {
+        n_lists.max(1)
+    } else {
+        nprobe
+    }
+}
+
+/// The lists it has probed before row number `row` (from 1).
+fn settled_lists(start: usize, row: u64) -> usize {
+    let depth = (row as f64 / calibrate::TOP_K as f64).max(1.0);
+    (start as f64 * depth.sqrt().sqrt()).ceil() as usize
 }
 
 /// The scan has no way to learn the query's real `LIMIT` (see module docstring),
@@ -848,6 +872,10 @@ unsafe fn next_iterative_batch(
             (*scan).heapRelation,
             (*scan).xs_snapshot,
         );
+        // Called for every few rows: no log line for each.
+        if cont.settled.is_some() {
+            return Some(cont.next_settled(index, heap, snapshot));
+        }
         let mut batch = cont.next_batch(index, heap, snapshot, step);
         cont.settle(&mut batch);
         pgrx::debug1!(
@@ -1338,15 +1366,14 @@ impl Scorer {
         );
     }
 
-    /// How a page's blocks are scored against the list last [`prepare`](Self::prepare)d; `with_lo`
-    /// computes the pruning bound too.
-    pub(crate) fn scoring(&self, with_lo: bool) -> Scoring<'_> {
+    /// How a page's blocks are scored against the list last [`prepare`](Self::prepare)d.
+    pub(crate) fn scoring(&self, margin: Option<f32>) -> Scoring<'_> {
         Scoring {
             kernel: self.kernel,
             prep: &self.prep,
             metric: self.metric,
             dp: self.ptq.len(),
-            with_lo,
+            margin,
         }
     }
 
@@ -1515,6 +1542,63 @@ unsafe fn fetch_vector_into(
     }
 }
 
+/// The heap side of a settled scan. The fetch state is opened with the first fetch.
+struct HeapFetcher {
+    heap: pg_sys::Relation,
+    snapshot: pg_sys::Snapshot,
+    attnum: i16,
+    dim: usize,
+    open: Option<(
+        *mut pg_sys::IndexFetchTableData,
+        *mut pg_sys::TupleTableSlot,
+    )>,
+    scratch: Vec<f32>,
+}
+
+impl HeapFetcher {
+    fn new(heap: pg_sys::Relation, snapshot: pg_sys::Snapshot, meta: &MetaPage) -> HeapFetcher {
+        HeapFetcher {
+            heap,
+            snapshot,
+            attnum: meta.heap_attnum,
+            dim: meta.dim as usize,
+            open: None,
+            scratch: Vec::new(),
+        }
+    }
+
+    /// The vector of the row at `tid`, `None` if the snapshot sees none ([`fetch_vector_into`]).
+    unsafe fn vector(&mut self, tid: pg_sys::ItemPointerData) -> Option<&[f32]> {
+        unsafe {
+            // Stays cancellable.
+            pgrx::check_for_interrupts();
+            let (fetch, slot) = *self.open.get_or_insert_with(|| {
+                #[cfg(not(feature = "pg19"))]
+                let fetch = pg_sys::table_index_fetch_begin(self.heap);
+                #[cfg(feature = "pg19")]
+                let fetch = pg_sys::table_index_fetch_begin(self.heap, 0);
+                (
+                    fetch,
+                    pg_sys::table_slot_create(self.heap, std::ptr::null_mut()),
+                )
+            });
+            self.scratch.resize(self.dim, 0.0);
+            let (snapshot, attnum) = (self.snapshot, self.attnum);
+            fetch_vector_into(fetch, slot, snapshot, tid, attnum, &mut self.scratch)
+                .then_some(self.scratch.as_slice())
+        }
+    }
+
+    unsafe fn close(self) {
+        if let Some((fetch, slot)) = self.open {
+            unsafe {
+                pg_sys::ExecDropSingleTupleTableSlot(slot);
+                pg_sys::table_index_fetch_end(fetch);
+            }
+        }
+    }
+}
+
 /// Exact-rescores `tids` from the heap (visibility check included — a
 /// vanished tuple just drops out) and returns them sorted by true distance.
 unsafe fn rescore_and_sort(
@@ -1657,9 +1741,14 @@ struct IvfCont {
     bounded: bool,
     /// The batch stops its rescore early ([`early_stop`]): `auto`'s first batch only.
     prune: bool,
+    /// The width of the bound, for a scan that reads one.
+    margin: Option<f32>,
     /// Sorted heap TIDs of the candidates an `auto` scan's first batch fetched; the restart leaves
     /// them out. Empty for every other scan.
     skip: Vec<(u32, u16)>,
+    /// `settled`: what is not handed out yet, and how many rows were.
+    settled: Option<Settled>,
+    handed_out: u64,
 }
 
 impl IvfCont {
@@ -1708,12 +1797,20 @@ impl IvfCont {
             // aborting the scan outright.
             ranked_lists.sort_by(|a, b| a.1.total_cmp(&b.1));
 
+            let settled = mode == IterativeScan::Settled;
             let nprobe = effective_nprobe(
                 meta,
                 directory.n_entries,
                 pred.is_some(),
-                mode != IterativeScan::Off,
+                mode != IterativeScan::Off && !settled,
             );
+            let nprobe = if settled {
+                let rows = meta.total_vectors.saturating_add(meta.inserted_since_build);
+                let fraction = SCAN_FRACTION_OVERRIDE.get();
+                settled_start(nprobe, directory.n_entries, rows, fraction)
+            } else {
+                nprobe
+            };
             // `off` never probes past the first `nprobe` lists.
             let keep = if mode == IterativeScan::Off {
                 nprobe
@@ -1745,7 +1842,14 @@ impl IvfCont {
                 last_dist: f32::NEG_INFINITY,
                 bounded: mode == IterativeScan::Off,
                 prune,
+                margin: if settled {
+                    Some(rabitq::SETTLE_MARGIN)
+                } else {
+                    prune.then_some(rabitq::PRUNE_MARGIN)
+                },
                 skip: Vec::new(),
+                settled: settled.then(|| Settled::new(blockscan::KEPT)),
+                handed_out: 0,
             }
         }
     }
@@ -1758,44 +1862,111 @@ impl IvfCont {
         unsafe {
             debug_assert!(self.cands.is_empty() && self.rescored_upto == 0);
             let end = self.next.saturating_add(n_lists).min(self.heads.len());
-            // Refills `rd_amcache` first if a relcache reset dropped it.
-            metapage::read(index);
-            let directory = cached_directory(index, &self.meta);
             let mut buf = if self.bounded {
                 CandBuf::best(self.pool)
             } else {
                 CandBuf::unbounded()
             };
+            let counters = self.score_lists(index, self.next..end, &mut buf);
+            self.cands = buf.into_candidates();
+            self.kept_all = self.cands.len() as u64 == counters.scanned;
+            drop_seen(&mut self.cands, &self.skip);
+            self.next = end;
+        }
+    }
+
+    /// Scores these lists into `buf`.
+    unsafe fn score_lists(
+        &mut self,
+        index: pg_sys::Relation,
+        lists: std::ops::Range<usize>,
+        buf: &mut CandBuf,
+    ) -> ScanCounters {
+        unsafe {
+            // Refills `rd_amcache` first if a relcache reset dropped it.
+            metapage::read(index);
+            let directory = cached_directory(index, &self.meta);
             let mut counters = ScanCounters::default();
+            record_lists_probed(lists.len());
             let filter = self.pred.map(|p| (p.lo, p.hi));
-            for &(list, head) in &self.heads[self.next..end] {
+            for &(list, head) in &self.heads[lists] {
                 debug_assert_ne!(head, INVALID_BLOCK, "empty lists filtered before ranking");
                 let entry = list as usize;
                 self.scorer
                     .prepare(list, directory.centroid(entry), directory.rotated(entry));
-                let scoring = self.scorer.scoring(self.prune && self.bounded);
+                let scoring = self.scorer.scoring(self.margin);
                 scan_list(
                     index,
                     head,
                     &self.meta,
                     &scoring,
                     filter,
-                    &mut buf,
+                    buf,
                     &mut counters,
                 );
             }
-            self.cands = buf.into_candidates();
-            self.kept_all = self.cands.len() as u64 == counters.scanned;
-            drop_seen(&mut self.cands, &self.skip);
             record_scan_counters(&counters);
-            record_lists_probed(end - self.next);
-            self.next = end;
+            counters
         }
     }
 
-    /// Every candidate rescored and every list probed.
+    /// Nothing left, and every list probed.
     fn exhausted(&self) -> bool {
-        self.rescored_upto >= self.cands.len() && self.next >= self.heads.len()
+        self.settled.as_ref().is_none_or(Settled::is_spent)
+            && self.rescored_upto >= self.cands.len()
+            && self.next >= self.heads.len()
+    }
+
+    /// The next rows of a settled scan, at least one unless none is left.
+    unsafe fn next_settled(
+        &mut self,
+        index: pg_sys::Relation,
+        heap: pg_sys::Relation,
+        snapshot: pg_sys::Snapshot,
+    ) -> Vec<(pg_sys::ItemPointerData, f32)> {
+        unsafe {
+            let mut settled = self.settled.take().expect("a settled scan");
+            while self.next < self.heads.len() {
+                let wanted = settled_lists(self.nprobe, self.handed_out + 1);
+                if self.next >= wanted && settled.has_unread() {
+                    break;
+                }
+                let step = (self.next / 4).max(1);
+                let end = wanted.max(self.next + step).min(self.heads.len());
+                let mut buf = settled.open();
+                self.score_lists(index, self.next..end, &mut buf);
+                settled.close(buf);
+                self.next = end;
+            }
+
+            let mut fetcher = HeapFetcher::new(heap, snapshot, &self.meta);
+            let query = std::mem::take(&mut self.query);
+            let (metric, probed) = (self.meta.metric, 0..self.next);
+            let served = settled.next_rows(
+                self.cap.saturating_sub(self.rescored),
+                &mut |buf| {
+                    self.score_lists(index, probed.clone(), buf);
+                },
+                &mut |c| {
+                    fetcher
+                        .vector(tid_of(c.tid))
+                        .map(|v| exact_key(metric, &query, v))
+                },
+            );
+            fetcher.close();
+            self.query = query;
+            self.settled = Some(settled);
+            self.rescored += served.fetched;
+            self.handed_out += served.rows.len() as u64;
+            if served.fetched > 0 {
+                record_scan_batch(served.fetched);
+            }
+            served
+                .rows
+                .into_iter()
+                .map(|(tid, key)| (tid_of(tid), key_to_distance(metric, key)))
+                .collect()
+        }
     }
 
     /// The next batch, exact-rescored, best first: the next `pool` candidates
@@ -1915,7 +2086,11 @@ unsafe fn ivf_first_batch(
         };
         let prune = early_stop(setting, scan_prune());
         let mut cont = IvfCont::begin(index, meta, query, pred, mode, prune);
-        let mut first = cont.next_batch(index, heap, snapshot, cont.nprobe);
+        let mut first = if mode == IterativeScan::Settled {
+            cont.next_settled(index, heap, snapshot)
+        } else {
+            cont.next_batch(index, heap, snapshot, cont.nprobe)
+        };
         if setting == IterativeScan::Auto {
             // Every record of every list fetched: a restart would find only the rows returned.
             let whole = cont.next >= cont.n_lists
@@ -2080,7 +2255,10 @@ pub(crate) unsafe fn test_corrupt_directory_n_entries(
 
 #[cfg(test)]
 mod tests {
-    use super::{Candidate, Predicate, drop_seen, early_stop, nprobe_for, pool_for};
+    use super::{
+        ALL_LISTS_ROWS, Candidate, Predicate, drop_seen, early_stop, nprobe_for, pool_for,
+        settled_lists, settled_start,
+    };
     use crate::am::IterativeScan;
     use crate::local::options::legacy_nprobe;
 
@@ -2121,7 +2299,7 @@ mod tests {
 
     #[test]
     fn only_the_first_batch_of_auto_stops_early_and_scan_prune_off_stops_it_everywhere() {
-        use IterativeScan::{Auto, Off, RelaxedOrder, StrictOrder};
+        use IterativeScan::{Auto, Off, RelaxedOrder, Settled, StrictOrder};
         for (setting, scan_prune, want) in [
             (Auto, true, true),
             (Auto, false, false),
@@ -2129,6 +2307,7 @@ mod tests {
             (Off, false, false),
             (RelaxedOrder, true, false),
             (StrictOrder, true, false),
+            (Settled, true, false),
         ] {
             assert_eq!(
                 early_stop(setting, scan_prune),
@@ -2150,6 +2329,28 @@ mod tests {
         assert_eq!(nprobe_for(26, 1000, 0.0, false, false), 26);
         assert_eq!(nprobe_for(127, 1000, 0.0, false, false), 127);
         assert_eq!(nprobe_for(500, 300, 0.0, false, false), 300);
+    }
+
+    #[test]
+    fn settled_start_of_a_small_table() {
+        for rows in [0, 20_000, ALL_LISTS_ROWS] {
+            assert_eq!(settled_start(9, 142, rows, 0.0), 142, "{rows} rows");
+            assert_eq!(settled_start(15, 142, rows, 0.1), 15, "{rows} rows");
+        }
+        assert_eq!(settled_start(14, 1_000, ALL_LISTS_ROWS + 1, 0.0), 14);
+        assert_eq!(settled_start(0, 0, 0, 0.0), 1);
+    }
+
+    #[test]
+    fn settled_lists_grow() {
+        for row in [1, 2, 10] {
+            assert_eq!(settled_lists(49, row), 49, "row {row}");
+        }
+        assert_eq!(settled_lists(49, 160), 98);
+        assert_eq!(settled_lists(49, 2_560), 196);
+        assert_eq!(settled_lists(1, 11), 2, "rounded up");
+        let counts: Vec<usize> = (1..5_000).map(|row| settled_lists(26, row)).collect();
+        assert!(counts.windows(2).all(|w| w[0] <= w[1]));
     }
 
     #[test]

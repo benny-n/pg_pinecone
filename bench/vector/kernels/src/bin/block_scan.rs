@@ -246,7 +246,7 @@ fn main() {
                     prep: &prep,
                     metric,
                     dp,
-                    with_lo,
+                    margin: with_lo.then_some(rabitq::PRUNE_MARGIN),
                 };
                 let mut buf = CandBuf::best(300);
                 let mut counters = ScanCounters::default();

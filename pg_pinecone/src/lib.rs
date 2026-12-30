@@ -27363,7 +27363,7 @@ mod tests {
             Spi::get_one::<String>("SHOW pinecone.max_scan_tuples").expect("SHOW max_scan_tuples"),
             Some("20000".to_string())
         );
-        for mode in ["relaxed_order", "strict_order", "off", "auto"] {
+        for mode in ["relaxed_order", "strict_order", "settled", "off", "auto"] {
             set_iterative_scan(mode);
             assert_eq!(
                 Spi::get_one::<String>("SHOW pinecone.iterative_scan").unwrap(),
@@ -28481,6 +28481,179 @@ mod tests {
             under_filled > 0,
             "premise: a cap below the pool leaves the LIMIT short"
         );
+    }
+
+    // `pinecone.iterative_scan = settled`.
+
+    /// Rows out of order.
+    fn late_rows(rows: &[(i64, f64)]) -> usize {
+        let mut farthest = f64::NEG_INFINITY;
+        rows.iter()
+            .filter(|(_, d)| {
+                farthest = farthest.max(*d);
+                *d < farthest - 1e-4
+            })
+            .count()
+    }
+
+    #[pg_test]
+    fn am_settled_scan_with_a_limit() {
+        install_am_opclasses();
+        let table = "am_settled_order";
+        let (n, n_queries, components, dim) = (20_000, 12, 100, 128);
+        let all = gaussian_mixture(17, n + n_queries, dim, components, SEPARATION_128D);
+        let (rows, queries) = all.split_at(n);
+        auto_table(table, rows, "seed = 17, rescore_multiplier = 1");
+        Spi::run("SET pinecone.scan_fraction = 1.0").expect("every list");
+
+        for k in [1usize, 10, 100, 1_000] {
+            let (mut settled_recall, mut auto_recall) = (0.0, 0.0);
+            let (mut late, mut most) = (0, 0);
+            for query in queries {
+                let exact = ids_of(&ranked_rows(table, "true", query, k, true));
+
+                set_iterative_scan("settled");
+                let got = ranked_rows(table, "true", query, k, false);
+                assert_eq!(got.len(), k);
+                late += late_rows(&got);
+                settled_recall += recall_of(&exact, &ids_of(&got));
+                most = most.max(scan_stats().rescored);
+
+                reset_iterative_scan();
+                auto_recall += recall_of(&exact, &nearest_ids(table, query, k, false));
+            }
+            let c = queries.len() as f64;
+            let (settled_recall, auto_recall) = (settled_recall / c, auto_recall / c);
+            stat_line(&format!(
+                "settled (20,000 x 128d, every list): LIMIT {k}: recall {settled_recall:.4} for at \
+                 most {most} rows rescored, {late} of {} rows late; auto {auto_recall:.4}",
+                k * queries.len()
+            ));
+            assert!(
+                late * 100 <= k * queries.len(),
+                "LIMIT {k}: {late} rows late"
+            );
+            assert!(settled_recall >= 0.99, "LIMIT {k}: {settled_recall}");
+            assert!(settled_recall >= auto_recall, "LIMIT {k}: {auto_recall}");
+        }
+    }
+
+    #[pg_test]
+    fn am_settled_scan_probes_on() {
+        install_am_opclasses();
+        let table = "am_settled_lists";
+        let vectors = gaussian_mixture(19, 20_000, 32, 200, 1.0);
+        auto_table(table, &vectors, "seed = 19");
+        Spi::run("SET pinecone.scan_fraction = 0.1").expect("start with a tenth of the lists");
+        let start = index_meta(&format!("{table}_idx")).n_lists.div_ceil(10) as i32;
+        set_iterative_scan("settled");
+
+        for &row in &[3usize, 777, 5_001, 12_345] {
+            let mut probed = Vec::new();
+            for k in [10usize, 200, 2_000] {
+                let got = nearest_ids(table, &vectors[row], k, false);
+                let distinct: std::collections::HashSet<i64> = got.iter().copied().collect();
+                assert_eq!((got.len(), distinct.len()), (k, k), "row {row}, LIMIT {k}");
+                let stats = scan_stats();
+                assert!(!stats.capped, "{stats:?}");
+                probed.push(stats.lists_probed);
+            }
+            assert_eq!(probed[0], start, "row {row}: LIMIT 10");
+            assert!(
+                probed.windows(2).all(|w| w[0] < w[1]),
+                "row {row}: {probed:?}"
+            );
+        }
+    }
+
+    #[pg_test]
+    fn am_settled_scan_of_a_small_table() {
+        install_am_opclasses();
+        let table = "am_settled_all";
+        let (n, n_queries, components, dim) = (20_000, 20, 100, 128);
+        let rows = gaussian_mixture(23, n, dim, components, SEPARATION_128D);
+        auto_table(table, &rows, "seed = 23");
+        let queries: Vec<Vec<f32>> = (0..n_queries)
+            .map(|i| {
+                let (a, b) = (&rows[i], &rows[i * 7 + 31]);
+                a.iter().zip(b).map(|(x, y)| (x + y) / 2.0).collect()
+            })
+            .collect();
+        let calibrated = index_meta(&format!("{table}_idx")).default_nprobe() as i32;
+
+        let (mut settled_recall, mut auto_recall) = (0.0, 0.0);
+        for query in &queries {
+            let exact = nearest_ids(table, query, 10, true);
+            set_iterative_scan("settled");
+            settled_recall += recall_of(&exact, &nearest_ids(table, query, 10, false));
+            assert!(scan_stats().lists_probed > calibrated, "{:?}", scan_stats());
+            assert_eq!(scan_detail().0, n as i64, "every record is scored");
+            reset_iterative_scan();
+            auto_recall += recall_of(&exact, &nearest_ids(table, query, 10, false));
+        }
+        let (settled_recall, auto_recall) = (
+            settled_recall / n_queries as f64,
+            auto_recall / n_queries as f64,
+        );
+        stat_line(&format!(
+            "settled, queries between blobs (20,000 x 128d): recall@10 {settled_recall:.3}, auto \
+             {auto_recall:.3}"
+        ));
+        assert!(settled_recall >= 0.99, "{settled_recall}");
+        assert!(settled_recall >= auto_recall, "{auto_recall}");
+    }
+
+    #[pg_test]
+    fn am_settled_scan_with_a_filter() {
+        install_am_opclasses();
+        let table = "am_settled_residual";
+        let (n, dim, n_clusters, n_tenants) = (8_000, 24, 20, 333);
+        let vectors = deterministic_clustered_vectors(211, n, dim, n_clusters);
+        build_residual_table(table, &vectors, n_tenants, "seed = 211, n_lists = 100");
+        Spi::run("SET pinecone.scan_fraction = 1.0").expect("every list");
+        assert_residual_plan_uses_index(table, "tenant = 7", &vectors[7], 10);
+
+        let (mut settled_recall, mut auto_recall) = (0.0, 0.0);
+        let queries = [11usize, 1_009, 2_003, 3_001, 4_999, 5_501, 6_607, 7_919];
+        for &row in &queries {
+            let where_sql = format!("tenant = {}", (row + 100) % n_tenants);
+            let exact = filtered_nearest_ids(table, &where_sql, &vectors[row], 10, true);
+            set_iterative_scan("settled");
+            let got = ranked_rows(table, &where_sql, &vectors[row], 10, false);
+            assert_eq!(got.len(), 10, "query row {row}");
+            assert!(late_rows(&got) <= 1, "query row {row}: {got:?}");
+            settled_recall += recall_of(&exact, &ids_of(&got));
+            reset_iterative_scan();
+            let auto = filtered_nearest_ids(table, &where_sql, &vectors[row], 10, false);
+            auto_recall += recall_of(&exact, &auto);
+        }
+        let c = queries.len() as f64;
+        let (settled_recall, auto_recall) = (settled_recall / c, auto_recall / c);
+        stat_line(&format!(
+            "settled residual (8,000 x 24d, 1 in 333, every list): recall@10 {settled_recall:.4}, \
+             auto {auto_recall:.4}"
+        ));
+        assert!(settled_recall >= 0.98, "{settled_recall}");
+        assert!(settled_recall >= auto_recall, "{auto_recall}");
+    }
+
+    #[pg_test]
+    fn am_settled_scan_ends_at_the_cap() {
+        install_am_opclasses();
+        let table = "am_settled_cap";
+        let vectors = deterministic_clustered_vectors(211, 8_000, 24, 20);
+        build_residual_table(table, &vectors, 333, "seed = 211, n_lists = 100");
+        set_iterative_scan("settled");
+        Spi::run("SET pinecone.max_scan_tuples = 50").expect("a cap of 50 rows");
+        let rows = ranked_rows(table, "true", &vectors[5], 200, false);
+        let stats = scan_stats();
+        assert_eq!(rows.len(), 50, "the rows fetched: {stats:?}");
+        assert!(stats.capped && stats.rescored == 50, "{stats:?}");
+        assert!(late_rows(&rows) <= 1, "{rows:?}");
+        Spi::run("RESET pinecone.max_scan_tuples").expect("default cap");
+
+        let rows = ranked_rows(table, "true", &vectors[5], 200, false);
+        assert_eq!((rows.len(), scan_stats().capped), (200, false));
     }
 
     /// A rescan starts fresh whether or not the scan before it needed its continuation: an inner
