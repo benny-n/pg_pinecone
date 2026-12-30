@@ -29558,6 +29558,28 @@ mod tests {
     }
 
     #[pg_test]
+    fn maintenance_schedule_maintenance_role_names() {
+        install_am_opclasses();
+        let table = "maint_role_name";
+        build_local_index_with_drift(table, 2, 1000, 300);
+        for role in ["maint.first.last", "Maint-Role"] {
+            Spi::run(&format!("CREATE ROLE \"{role}\" SUPERUSER")).expect("create role");
+            Spi::run(&format!("SET ROLE \"{role}\"")).expect("set role");
+            Spi::run(&format!(
+                "SELECT pinecone.schedule_maintenance('{table}_idx', 0.2)"
+            ))
+            .expect("schedule_maintenance");
+            Spi::run("RESET ROLE").expect("reset role");
+            let recorded = Spi::get_one::<String>(
+                "SELECT r.rolname::text FROM pinecone.index_maintenance m \
+                 JOIN pg_catalog.pg_roles r ON r.oid = m.scheduled_by",
+            )
+            .expect("scheduled_by query");
+            assert_eq!(recorded.as_deref(), Some(role));
+        }
+    }
+
+    #[pg_test]
     fn maintenance_auto_maintain_on_reindexes_past_threshold_and_resets_drift() {
         install_am_opclasses();
         let table = "maint_round_reindex";

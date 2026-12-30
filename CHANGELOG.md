@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **`pinecone.schedule_maintenance` works for every role name.**
 - **Native indexes on `halfvec` columns.** `halfvec_cosine_ops`, `halfvec_l2_ops` and `halfvec_ip_ops` for
   `USING pinecone`, and `create_index` / `set_engine` pick them for a `halfvec` column. Half the table and half
   each rescored row's read; the rescore ranks by the stored values. The update script adds the operator classes

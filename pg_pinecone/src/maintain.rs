@@ -574,7 +574,7 @@ pub(crate) fn schedule_maintenance(idx: PgRelation, drift_threshold: f64) {
     }
     Spi::run_with_args(
         "INSERT INTO pinecone.index_maintenance (index_relid, drift_threshold, scheduled_by) \
-         VALUES ($1::oid::regclass, $2, current_user::regrole) \
+         VALUES ($1::oid::regclass, $2, pg_catalog.quote_ident(current_user)::regrole) \
          ON CONFLICT (index_relid) DO UPDATE SET \
              drift_threshold = EXCLUDED.drift_threshold, \
              scheduled_by = EXCLUDED.scheduled_by, \
